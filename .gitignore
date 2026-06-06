@@ -1,0 +1,9 @@
+.venv/
+.model_cache/
+__pycache__/
+*.py[cod]
+
+data/raw_commits.csv
+incidents/risky_prs.json
+vector_store/pr_faiss_index.bin
+vector_store/pr_map.json

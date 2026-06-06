@@ -1,0 +1,198 @@
+{
+  "name": "PR Risk Analyzer",
+  "nodes": [
+    {
+      "parameters": {
+        "path": "pr-risk",
+        "httpMethod": "POST",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "github-webhook",
+      "name": "GitHub PR Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "webhookId": "pr-risk"
+    },
+    {
+      "parameters": {
+        "url": "={{$json.body.pull_request.url + '/files'}}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "fetch-pr-files",
+      "name": "Fetch PR Files",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const webhook = $('GitHub PR Webhook').first().json.body;\nconst files = items.map(item => item.json);\nreturn [{\n  json: {\n    pr_title: webhook.pull_request.title,\n    pr_description: webhook.pull_request.body || webhook.pull_request.title,\n    author: webhook.pull_request.user.login,\n    changed_files: webhook.pull_request.changed_files,\n    additions: webhook.pull_request.additions,\n    deletions: webhook.pull_request.deletions,\n    files: files.map(file => ({ filename: file.filename, additions: file.additions, deletions: file.deletions, status: file.status }))\n  }\n}];"
+      },
+      "id": "extract-pr-context",
+      "name": "Extract PR Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8001/similar-prs",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "pr_description",
+              "value": "={{$json.pr_description}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "similar-prs",
+      "name": "Similar PRs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, -120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"gpt-4o-mini\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Return only valid JSON with keys intent, risk_score, risk_reason, recommendation. recommendation must be MERGE, REVIEW, or BLOCK.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Analyze PR risk. Title: {{$json.pr_title}} Description: {{$json.pr_description}} Files: {{JSON.stringify($json.files)}} Additions: {{$json.additions}} Deletions: {{$json.deletions}}\"\n    }\n  ],\n  \"temperature\": 0.2,\n  \"response_format\": {\"type\": \"json_object\"}\n}",
+        "options": {}
+      },
+      "id": "llm-risk-score",
+      "name": "LLM Risk Score",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 120]
+    },
+    {
+      "parameters": {
+        "jsCode": "const context = $('Extract PR Context').first().json;\nconst similar = $('Similar PRs').first().json.similar_prs;\nconst raw = items[0].json.choices[0].message.content.replace(/```json|```/g, '').trim();\nconst llm = JSON.parse(raw);\nconst emoji = llm.risk_score < 40 ? '🟢' : llm.risk_score <= 70 ? '🟡' : '🔴';\nconst decisionIcon = llm.recommendation === 'BLOCK' ? '🚫' : llm.recommendation === 'REVIEW' ? '⚠️' : '✅';\nreturn [{ json: { ...context, ...llm, similar_prs: similar, risk_emoji: emoji, decision_icon: decisionIcon } }];"
+      },
+      "id": "merge-report-data",
+      "name": "Merge Report Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{$json.risk_score}}",
+              "operation": "larger",
+              "value2": 60
+            }
+          ]
+        }
+      },
+      "id": "risk-threshold",
+      "name": "Risk > 60",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 0]
+    },
+    {
+      "parameters": {
+        "url": "https://hooks.slack.com/services/REPLACE/ME",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"text\": \"🔍 PR Risk Report\\n━━━━━━━━━━━━━━━━━━━━━━━━━\\nPR:      {{$json.pr_title}}\\nAuthor:  {{$json.author}}\\nFiles:   {{$json.changed_files}} changed  |  +{{$json.additions}}  -{{$json.deletions}}\\n━━━━━━━━━━━━━━━━━━━━━━━━━\\nRisk Score:  {{$json.risk_emoji}} {{$json.risk_score}}/100\\nIntent:      {{$json.intent}}\\nWhy Risky:   {{$json.risk_reason}}\\nDecision:    {{$json.decision_icon}} {{$json.recommendation}}\\n━━━━━━━━━━━━━━━━━━━━━━━━━\\n📂 Similar Past Incidents:\\n1. {{$json.similar_prs[0].pr_title}}\\n   → {{$json.similar_prs[0].what_broke}}\\n2. {{$json.similar_prs[1].pr_title}}\\n   → {{$json.similar_prs[1].what_broke}}\\n━━━━━━━━━━━━━━━━━━━━━━━━━\"\n}",
+        "options": {}
+      },
+      "id": "slack-report",
+      "name": "Slack Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1440, -100]
+    }
+  ],
+  "connections": {
+    "GitHub PR Webhook": {
+      "main": [
+        [
+          {
+            "node": "Fetch PR Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch PR Files": {
+      "main": [
+        [
+          {
+            "node": "Extract PR Context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PR Context": {
+      "main": [
+        [
+          {
+            "node": "Similar PRs",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "LLM Risk Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Risk Score": {
+      "main": [
+        [
+          {
+            "node": "Merge Report Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Report Data": {
+      "main": [
+        [
+          {
+            "node": "Risk > 60",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk > 60": {
+      "main": [
+        [
+          {
+            "node": "Slack Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
